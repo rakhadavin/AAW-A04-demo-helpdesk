@@ -1,9 +1,25 @@
+import logging
 import os
 import time
+from contextlib import contextmanager
 
 from flask import Flask, jsonify, render_template, request
+from opentelemetry import trace
 from psycopg import connect
 from psycopg.rows import dict_row
+from werkzeug.exceptions import HTTPException
+
+from observability import (
+    SERVICE_NAME,
+    configure_observability,
+    log_event,
+    log_exception,
+    metrics_response,
+    observe_db_query,
+    record_ticket_created,
+    record_ticket_status_update,
+    set_ticket_status_snapshot,
+)
 
 DATABASE_URL = os.environ.get(
     "DATABASE_URL",
@@ -13,12 +29,29 @@ PORT = int(os.environ.get("PORT", "5000"))
 
 VALID_PRIORITIES = {"low", "medium", "high"}
 VALID_STATUSES = {"open", "in_progress", "resolved"}
+TRACER = trace.get_tracer(SERVICE_NAME)
 
 app = Flask(__name__)
+configure_observability(app)
 
 
 def get_connection():
     return connect(DATABASE_URL, row_factory=dict_row)
+
+
+@contextmanager
+def monitored_cursor(operation):
+    started_at = time.perf_counter()
+
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                yield cur
+        observe_db_query(operation, time.perf_counter() - started_at, "success")
+    except Exception as error:
+        observe_db_query(operation, time.perf_counter() - started_at, "error")
+        log_exception("db.operation.failed", error, operation=operation)
+        raise
 
 
 def wait_for_db(max_attempts=30, delay_seconds=2):
@@ -39,57 +72,55 @@ def wait_for_db(max_attempts=30, delay_seconds=2):
 
 
 def fetch_departments():
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id, name
-                FROM departments
-                ORDER BY name ASC
-                """
-            )
-            return cur.fetchall()
+    with monitored_cursor("fetch_departments") as cur:
+        cur.execute(
+            """
+            SELECT id, name
+            FROM departments
+            ORDER BY name ASC
+            """
+        )
+        return cur.fetchall()
 
 
 def fetch_ticket_summary():
     summary = {"open": 0, "in_progress": 0, "resolved": 0}
 
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT status, COUNT(*) AS total
-                FROM tickets
-                GROUP BY status
-                """
-            )
-            for row in cur.fetchall():
-                summary[row["status"]] = row["total"]
+    with monitored_cursor("fetch_ticket_summary") as cur:
+        cur.execute(
+            """
+            SELECT status, COUNT(*) AS total
+            FROM tickets
+            GROUP BY status
+            """
+        )
+        for row in cur.fetchall():
+            summary[row["status"]] = row["total"]
 
+    set_ticket_status_snapshot(summary)
     return summary
 
 
 def fetch_tickets():
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT
-                  t.id,
-                  t.title,
-                  t.description,
-                  t.reporter_name AS "reporterName",
-                  t.priority,
-                  t.status,
-                  t.created_at AS "createdAt",
-                  d.id AS "departmentId",
-                  d.name AS "departmentName"
-                FROM tickets t
-                JOIN departments d ON d.id = t.department_id
-                ORDER BY t.created_at DESC, t.id DESC
-                """
-            )
-            return cur.fetchall()
+    with monitored_cursor("fetch_tickets") as cur:
+        cur.execute(
+            """
+            SELECT
+              t.id,
+              t.title,
+              t.description,
+              t.reporter_name AS "reporterName",
+              t.priority,
+              t.status,
+              t.created_at AS "createdAt",
+              d.id AS "departmentId",
+              d.name AS "departmentName"
+            FROM tickets t
+            JOIN departments d ON d.id = t.department_id
+            ORDER BY t.created_at DESC, t.id DESC
+            """
+        )
+        return cur.fetchall()
 
 
 def serialize_ticket(ticket):
@@ -111,12 +142,16 @@ def home():
     return render_template("index.html")
 
 
+@app.get("/metrics")
+def metrics():
+    return metrics_response()
+
+
 @app.get("/health")
 def health():
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS total FROM tickets")
-            total = cur.fetchone()["total"]
+    with monitored_cursor("health_ticket_count") as cur:
+        cur.execute("SELECT COUNT(*) AS total FROM tickets")
+        total = cur.fetchone()["total"]
 
     return jsonify(
         {
@@ -161,8 +196,11 @@ def create_ticket():
     if not isinstance(department_id, int):
         return jsonify({"error": "Department must be selected"}), 400
 
-    with get_connection() as conn:
-        with conn.cursor() as cur:
+    with TRACER.start_as_current_span("ticket.create") as span:
+        span.set_attribute("helpdesk.department_id", department_id)
+        span.set_attribute("helpdesk.priority", priority)
+
+        with monitored_cursor("create_ticket") as cur:
             cur.execute(
                 """
                 INSERT INTO tickets (title, description, reporter_name, priority, department_id)
@@ -192,6 +230,16 @@ def create_ticket():
             department = cur.fetchone()
 
     ticket["departmentName"] = department["name"] if department else "Unknown"
+    record_ticket_created(ticket["departmentName"], priority)
+    fetch_ticket_summary()
+    log_event(
+        logging.INFO,
+        "ticket.created",
+        ticket_id=ticket["id"],
+        department=ticket["departmentName"],
+        priority=priority,
+        reporter_name=reporter_name,
+    )
     return jsonify(serialize_ticket(ticket)), 201
 
 
@@ -203,8 +251,11 @@ def update_ticket_status(ticket_id):
     if status not in VALID_STATUSES:
         return jsonify({"error": "Status must be open, in_progress, or resolved"}), 400
 
-    with get_connection() as conn:
-        with conn.cursor() as cur:
+    with TRACER.start_as_current_span("ticket.status_update") as span:
+        span.set_attribute("helpdesk.ticket_id", ticket_id)
+        span.set_attribute("helpdesk.target_status", status)
+
+        with monitored_cursor("update_ticket_status") as cur:
             cur.execute(
                 """
                 SELECT status, department_id
@@ -248,9 +299,35 @@ def update_ticket_status(ticket_id):
             department = cur.fetchone()
 
     ticket["departmentName"] = department["name"] if department else "Unknown"
+    record_ticket_status_update(
+        ticket["departmentName"], current_ticket["status"], status
+    )
+    fetch_ticket_summary()
+    log_event(
+        logging.INFO,
+        "ticket.status.updated",
+        ticket_id=ticket["id"],
+        department=ticket["departmentName"],
+        from_status=current_ticket["status"],
+        to_status=status,
+    )
     return jsonify(serialize_ticket(ticket))
+
+
+@app.errorhandler(Exception)
+def handle_exception(error):
+    if isinstance(error, HTTPException):
+        return error
+
+    log_exception("http.unhandled_exception", error, path=request.path)
+
+    if request.path.startswith("/api/") or request.path in {"/health", "/metrics"}:
+        return jsonify({"error": "Internal server error"}), 500
+
+    return "Internal server error", 500
 
 
 if __name__ == "__main__":
     wait_for_db()
+    log_event(logging.INFO, "application.started", port=PORT)
     app.run(host="0.0.0.0", port=PORT, debug=False)
